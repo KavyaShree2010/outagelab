@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Lint & unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check . && ruff format --check .
+      - run: pytest
+
+  chaos-smoke:
+    name: Boot the lab, send traffic, break it, watch it heal
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install httpx prometheus-client
+
+      - name: Start the lab with Docker Compose
+        run: docker compose up -d --build --wait db inventory payments shop
+
+      - name: Normal traffic should be healthy
+        run: python simulator/simulate.py --rps 10 --duration 10 --report-every 5 --metrics-port 0
+
+      - name: Flaky payments should hurt, then recover after reset
+        run: |
+          python chaos/chaos.py flaky-payments
+          python simulator/simulate.py --rps 10 --duration 6 --report-every 6 --metrics-port 0
+          python chaos/chaos.py reset
+
+      - name: A crashed service should be restarted automatically
+        run: |
+          python chaos/chaos.py crash-payments
+          for i in $(seq 1 30); do
+            if curl -fsS localhost:8003/health; then echo; echo "payments is back after ~$((i * 2))s"; exit 0; fi
+            sleep 2
+          done
+          echo "payments did not come back"; docker compose ps; docker compose logs payments; exit 1
+
+      - name: Show container status and order stats
+        if: always()
+        run: |
+          docker compose ps
+          curl -s localhost:8001/orders/stats || true

@@ -1,0 +1,75 @@
+# The whole lab on your laptop:   docker compose up --build
+# Then in another terminal:       python chaos/chaos.py crash-payments
+#
+# Ports on your laptop:  shop 8001 | inventory 8002 | payments 8003 | simulator metrics 9100
+
+x-service: &service
+  build: .
+  image: outagelab:local
+  restart: unless-stopped        # a crashed service is restarted automatically (self-healing, level 1)
+  environment: &env
+    DATABASE_URL: postgresql+psycopg://outagelab:outagelab@db:5432/outagelab
+    CHAOS_TOKEN: ${CHAOS_TOKEN:-local-chaos-token}
+  depends_on:
+    db:
+      condition: service_healthy
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: outagelab
+      POSTGRES_PASSWORD: outagelab   # local lab only; real secrets come later from Kubernetes/Azure
+      POSTGRES_DB: outagelab
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U outagelab"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  inventory:
+    <<: *service
+    environment:
+      <<: *env
+      SERVICE: inventory
+    ports: ["8002:8000"]
+
+  payments:
+    <<: *service
+    environment:
+      <<: *env
+      SERVICE: payments
+    ports: ["8003:8000"]
+
+  shop:
+    <<: *service
+    environment:
+      <<: *env
+      SERVICE: shop
+      INVENTORY_URL: http://inventory:8000
+      PAYMENTS_URL: http://payments:8000
+    ports: ["8001:8000"]
+    mem_limit: 256m                # the memory-leak scenario hits this limit and gets the shop killed
+    depends_on:
+      db:
+        condition: service_healthy
+      inventory:
+        condition: service_healthy
+      payments:
+        condition: service_healthy
+
+  simulator:
+    <<: *service
+    environment:
+      SERVICE: simulator
+      SHOP_URL: http://shop:8000
+      SIM_RPS: ${SIM_RPS:-10}
+    ports: ["9100:9100"]
+    depends_on:
+      shop:
+        condition: service_healthy
+
+volumes:
+  pgdata:
