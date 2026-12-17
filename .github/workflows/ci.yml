@@ -27,6 +27,12 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: ruff check . && ruff format --check .
       - run: pytest
+      - name: Check alert rules and Alertmanager config with the official tools
+        run: |
+          F=deploy/helm/outagelab/files
+          docker run --rm -v "$PWD/$F:/f" --entrypoint promtool prom/prometheus:v3.5.0 check rules /f/alerts.yml
+          docker run --rm -v "$PWD/$F:/f" --entrypoint amtool prom/alertmanager:v0.28.1 check-config /f/alertmanager.yml
+          python -c "import json; json.load(open('$F/dashboard.json'))"
 
   # ------------------------------------------------------------------
   compose-chaos:
@@ -59,6 +65,19 @@ jobs:
           done
           docker compose ps; docker compose logs payments; exit 1
 
+      - name: "Alert -> automatic fix -> incident report"
+        run: |
+          docker compose up -d --wait prometheus alertmanager grafana remediator simulator
+          sleep 20                                   # let Prometheus see normal traffic first
+          python chaos/chaos.py flaky-payments       # break payments and leave it broken
+          python scripts/wait_for_incident.py payments --timeout 240
+          python chaos/chaos.py status
+          curl -fsS localhost:3000/api/health        # Grafana is up
+
+      - name: Show monitoring logs on failure
+        if: failure()
+        run: docker compose logs remediator alertmanager prometheus --tail 60
+
   # ------------------------------------------------------------------
   kubernetes:
     name: Kubernetes (kind) - self-healing and bad-deploy rollback
@@ -88,7 +107,7 @@ jobs:
       - name: Install OutageLab with Helm
         run: |
           helm install outagelab deploy/helm/outagelab -n outagelab --create-namespace \
-            --set image.tag=latest --set image.pullPolicy=Never --wait --timeout 5m
+            --set image.tag=latest --set image.pullPolicy=Never --wait --timeout 8m
           kubectl get pods -n outagelab -o wide
 
       - name: Normal traffic is healthy
@@ -123,12 +142,21 @@ jobs:
           helm history outagelab -n outagelab
           python simulator/simulate.py --rps 10 --duration 10 --metrics-port 0 --min-healthy 95
 
+      - name: "Alert -> automatic fix on Kubernetes (only the broken pod)"
+        run: |
+          python simulator/simulate.py --rps 10 --duration 240 --metrics-port 0 --report-every 30 &
+          sleep 30
+          python chaos/chaos.py flaky-payments       # hits one of the two payments pods
+          python scripts/wait_for_incident.py payments --timeout 200
+          kill %1 || true
+
       - name: Show the cluster on failure
         if: failure()
         run: |
           kubectl get all -n outagelab
           kubectl describe pods -n outagelab | tail -100
           kubectl logs -n outagelab -l app.kubernetes.io/component=payments --tail 30 --prefix
+          kubectl logs -n outagelab -l app.kubernetes.io/component=remediator --tail 60
 
   # ------------------------------------------------------------------
   publish:

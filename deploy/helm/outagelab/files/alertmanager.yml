@@ -1,0 +1,14 @@
+# Alertmanager: where alerts go. Here, every alert goes to the remediator.
+# (In a company you would add Slack, email or PagerDuty receivers here.)
+route:
+  receiver: remediator
+  group_by: [alertname, service, instance]
+  group_wait: 5s        # wait a moment to batch alerts that fire together
+  group_interval: 10s
+  repeat_interval: 1h
+
+receivers:
+  - name: remediator
+    webhook_configs:
+      - url: http://remediator:8000/alerts
+        send_resolved: true

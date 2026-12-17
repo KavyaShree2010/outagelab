@@ -1,0 +1,45 @@
+# Alert rules: when Prometheus should wake someone up (here: the remediator).
+# Every rule ignores /health, /chaos and /metrics, so only real customer traffic counts.
+groups:
+  - name: outagelab
+    rules:
+      # Share of real requests that fail with a 5xx error, per service (0.1 = 10%)
+      - record: service:error_ratio:rate1m
+        expr: |
+          sum by (service) (rate(outagelab_requests_total{status=~"5..", path!~"/health.*|/chaos.*"}[1m]))
+          /
+          sum by (service) (rate(outagelab_requests_total{path!~"/health.*|/chaos.*"}[1m]))
+
+      # 95% of requests finish faster than this many seconds, per service
+      - record: service:latency_p95:rate1m
+        expr: |
+          histogram_quantile(0.95,
+            sum by (service, le) (rate(outagelab_request_duration_seconds_bucket{path!~"/health.*|/chaos.*"}[1m])))
+
+      - alert: HighErrorRate
+        expr: service:error_ratio:rate1m > 0.10
+        for: 20s
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.service }}: {{ $value | humanizePercentage }} of requests are failing"
+
+      - alert: HighLatency
+        expr: service:latency_p95:rate1m > 1
+        for: 20s
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.service }}: 95% of requests take up to {{ $value | humanize }}s"
+
+      - alert: ServiceDown
+        expr: up{job="outagelab"} == 0
+        for: 20s
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.service }} ({{ $labels.instance }}) is not answering"
+
+      - alert: MemoryLeak
+        expr: process_resident_memory_bytes{job="outagelab"} > 160e6
+        for: 10s
+        labels: { severity: page }
+        annotations:
+          summary: "{{ $labels.service }} ({{ $labels.instance }}) is using {{ $value | humanize1024 }}B of memory"

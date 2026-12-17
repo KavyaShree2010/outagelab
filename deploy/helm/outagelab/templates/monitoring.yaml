@@ -1,0 +1,349 @@
+# Day 3: Prometheus (collects metrics, fires alerts) -> Alertmanager (routes alerts)
+#        -> remediator (fixes the cause, writes incident reports). Grafana shows it all.
+# The rule, routing and dashboard files live in files/ and are shared with Docker Compose.
+{{- if .Values.monitoring.enabled }}
+{{- $m := .Values.monitoring }}
+{{- $ns := .Release.Namespace }}
+---
+# Prometheus may look up pods in this namespace to find what to scrape (nothing else).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  labels:
+    {{- include "outagelab.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: prometheus-discovery
+  labels:
+    {{- include "outagelab.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: prometheus-discovery
+  labels:
+    {{- include "outagelab.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: prometheus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: prometheus-discovery
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  labels:
+    {{- include "outagelab.labels" . | nindent 4 }}
+data:
+  alerts.yml: |
+    {{- .Files.Get "files/alerts.yml" | nindent 4 }}
+  prometheus.yml: |
+    global:
+      scrape_interval: 5s
+      evaluation_interval: 5s
+    rule_files: [/etc/prometheus/alerts.yml]
+    alerting:
+      alertmanagers:
+        - static_configs: [{ targets: ["alertmanager:9093"] }]
+    scrape_configs:
+      # Scrape every running pod of the store services directly (not through the Service),
+      # so each copy is watched on its own.
+      - job_name: outagelab
+        honor_labels: true
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces: { names: [{{ $ns }}] }
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_component]
+            regex: shop|inventory|payments|remediator
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_phase]
+            regex: Running
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_ip]
+            target_label: __address__
+            replacement: $1:8000
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_component]
+            target_label: service
+          - source_labels: [__meta_kubernetes_pod_name]
+            target_label: pod
+      - job_name: simulator
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces: { names: [{{ $ns }}] }
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_component]
+            regex: simulator
+            action: keep
+          - source_labels: [__meta_kubernetes_pod_ip]
+            target_label: __address__
+            replacement: $1:9100
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  labels:
+    {{- include "outagelab.labels" . | nindent 4 }}
+    app.kubernetes.io/component: prometheus
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: prometheus
+  template:
+    metadata:
+      labels:
+        {{- include "outagelab.labels" . | nindent 8 }}
+        app.kubernetes.io/component: prometheus
+      annotations:
+        checksum/config: {{ .Files.Get "files/alerts.yml" | sha256sum }}
+    spec:
+      serviceAccountName: prometheus
+      containers:
+        - name: prometheus
+          image: {{ $m.prometheus.image }}
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.retention.time=2d
+          ports:
+            - { name: http, containerPort: 9090 }
+          readinessProbe:
+            httpGet: { path: /-/ready, port: http }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 512Mi }
+          volumeMounts:
+            - { name: config, mountPath: /etc/prometheus }
+            - { name: data, mountPath: /prometheus }
+      volumes:
+        - name: config
+          configMap: { name: prometheus-config }
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  labels:
+    {{- include "outagelab.labels" . | nindent 4 }}
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/component: prometheus
+  ports:
+    - { name: http, port: 9090, targetPort: http, nodePort: {{ $m.prometheus.nodePort }} }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alertmanager-config
+  labels:
+    {{- include "outagelab.labels" . | nindent 4 }}
+data:
+  alertmanager.yml: |
+    {{- .Files.Get "files/alertmanager.yml" | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alertmanager
+  labels:
+    {{- include "outagelab.labels" . | nindent 4 }}
+    app.kubernetes.io/component: alertmanager
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: alertmanager
+  template:
+    metadata:
+      labels:
+        {{- include "outagelab.labels" . | nindent 8 }}
+        app.kubernetes.io/component: alertmanager
+      annotations:
+        checksum/config: {{ .Files.Get "files/alertmanager.yml" | sha256sum }}
+    spec:
+      containers:
+        - name: alertmanager
+          image: {{ $m.alertmanager.image }}
+          args: [--config.file=/etc/alertmanager/alertmanager.yml]
+          ports:
+            - { name: http, containerPort: 9093 }
+          readinessProbe:
+            httpGet: { path: /-/ready, port: http }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          volumeMounts:
+            - { name: config, mountPath: /etc/alertmanager }
+      volumes:
+        - name: config
+          configMap: { name: alertmanager-config }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: alertmanager
+  labels:
+    {{- include "outagelab.labels" . | nindent 4 }}
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/component: alertmanager
+  ports:
+    - { name: http, port: 9093, targetPort: http, nodePort: {{ $m.alertmanager.nodePort }} }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-provisioning
+  labels:
+    {{- include "outagelab.labels" . | nindent 4 }}
+data:
+  datasource.yml: |
+    {{- .Files.Get "files/grafana-datasource.yml" | nindent 4 }}
+  dashboards.yml: |
+    {{- .Files.Get "files/grafana-dashboards.yml" | nindent 4 }}
+  dashboard.json: |
+    {{- .Files.Get "files/dashboard.json" | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  labels:
+    {{- include "outagelab.labels" . | nindent 4 }}
+    app.kubernetes.io/component: grafana
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: grafana
+  template:
+    metadata:
+      labels:
+        {{- include "outagelab.labels" . | nindent 8 }}
+        app.kubernetes.io/component: grafana
+      annotations:
+        checksum/dashboard: {{ .Files.Get "files/dashboard.json" | sha256sum }}
+    spec:
+      containers:
+        - name: grafana
+          image: {{ $m.grafana.image }}
+          env:
+            - { name: GF_AUTH_ANONYMOUS_ENABLED, value: "true" }   # local lab: view without logging in
+            - { name: GF_AUTH_ANONYMOUS_ORG_ROLE, value: Viewer }
+            - name: GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH
+              value: /var/lib/grafana/dashboards/dashboard.json
+          ports:
+            - { name: http, containerPort: 3000 }
+          readinessProbe:
+            httpGet: { path: /api/health, port: http }
+          resources:
+            requests: { cpu: 50m, memory: 96Mi }
+            limits: { memory: 256Mi }
+          volumeMounts:
+            - name: provisioning
+              mountPath: /etc/grafana/provisioning/datasources/datasource.yml
+              subPath: datasource.yml
+            - name: provisioning
+              mountPath: /etc/grafana/provisioning/dashboards/dashboards.yml
+              subPath: dashboards.yml
+            - name: provisioning
+              mountPath: /var/lib/grafana/dashboards/dashboard.json
+              subPath: dashboard.json
+      volumes:
+        - name: provisioning
+          configMap: { name: grafana-provisioning }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  labels:
+    {{- include "outagelab.labels" . | nindent 4 }}
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/component: grafana
+  ports:
+    - { name: http, port: 3000, targetPort: http, nodePort: {{ $m.grafana.nodePort }} }
+{{- end }}
+{{- if .Values.remediator.enabled }}
+---
+# One copy only: it keeps its incident list in memory.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: remediator
+  labels:
+    {{- include "outagelab.labels" . | nindent 4 }}
+    app.kubernetes.io/component: remediator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: remediator
+  template:
+    metadata:
+      labels:
+        {{- include "outagelab.labels" . | nindent 8 }}
+        app.kubernetes.io/component: remediator
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+      containers:
+        - name: remediator
+          image: {{ include "outagelab.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - { name: SERVICE, value: remediator }
+            - { name: APP_VERSION, value: {{ .Values.image.tag | quote }} }
+            - { name: PROMETHEUS_URL, value: "http://prometheus:9090" }
+            - { name: AUTO_REMEDIATE, value: {{ .Values.remediator.autoRemediate | quote }} }
+            - name: CHAOS_TOKEN
+              valueFrom:
+                secretKeyRef: { name: outagelab-secrets, key: CHAOS_TOKEN }
+          ports:
+            - { name: http, containerPort: 8000 }
+          livenessProbe:
+            httpGet: { path: /health/live, port: http }
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+          resources:
+            requests: { cpu: 20m, memory: 64Mi }
+            limits: { memory: 192Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+          volumeMounts:
+            - { name: incidents, mountPath: /app/incidents }
+      volumes:
+        - name: incidents
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: remediator
+  labels:
+    {{- include "outagelab.labels" . | nindent 4 }}
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/component: remediator
+  ports:
+    - { name: http, port: 8000, targetPort: http, nodePort: {{ .Values.remediator.nodePort }} }
+{{- end }}

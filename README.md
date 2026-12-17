@@ -2,75 +2,102 @@
 
 [![CI/CD](https://github.com/KavyaShree2010/outagelab/actions/workflows/ci.yml/badge.svg)](https://github.com/KavyaShree2010/outagelab/actions/workflows/ci.yml)
 
-OutageLab runs a small mock online store, sends it traffic from simulated shoppers, and **breaks it on purpose**: crashed services, slow dependencies, buggy releases, memory leaks. You watch how the system fails, detects the problem and heals itself. No real users or accounts are involved; everything is simulated.
-
-> Build status: **Day 2 of 3 done.** The store runs on Kubernetes with self-healing, safe rollouts, automated pod-killing chaos, a CI/CD pipeline and GitOps with Argo CD. Monitoring and auto-remediation come next.
+OutageLab runs a small mock online store, sends it traffic from simulated shoppers, and **breaks it on purpose**: crashed services, slow dependencies, buggy releases, memory leaks, killed pods, bad deploys. Then it does what an on-call engineer does: **detects** the problem with metrics and alerts, **fixes** it automatically, and **writes the incident report**. No real users or accounts are involved; everything is simulated, and everything runs free on a laptop.
 
 ## How it works
 
 ```mermaid
 flowchart LR
     sim[Traffic simulator<br/>fake shoppers] -- "POST /orders" --> shop
-    shop[Shop] -- "1. reserve stock" --> inv[Inventory]
-    shop -- "2. charge" --> pay[Payments<br/>mock gateway]
-    shop -- "3. release stock<br/>if payment failed" --> inv
-    shop --> db[(PostgreSQL)]
-    inv --> db
+    shop[Shop] -- "reserve stock" --> inv[Inventory]
+    shop -- "charge" --> pay[Payments<br/>mock gateway]
+    shop & inv --> db[(PostgreSQL)]
     chaos[Chaos engine] -. "crash / slow down /<br/>inject errors / leak memory" .-> shop & inv & pay
+
+    prom[Prometheus] -. "scrape /metrics<br/>every 5 s" .-> shop & inv & pay
+    prom -- "alert fires" --> am[Alertmanager]
+    am -- "webhook" --> rem[Remediator]
+    rem -- "1. which instance is broken?" --> prom
+    rem -- "2. turn fault off / restart" --> pay
+    rem -- "3. write" --> rep[Incident report]
+    graf[Grafana] --> prom
 ```
 
+**The loop it proves:** break something → users see errors → Prometheus notices within ~30 s → Alertmanager calls the remediator → the remediator asks Prometheus *which exact container or pod* is broken, fixes only that one, and writes a timestamped incident report with time-to-mitigate and time-to-resolve.
+
 Every service has:
-- **`/health/live`** (liveness): is the process answering? If not, Kubernetes restarts it
-- **`/health`** (readiness): can it reach its database? If not, Kubernetes stops sending it traffic until it recovers
-- **`/metrics`**: request counts, errors and latency for Prometheus
+- **`/health/live`** (liveness): is the process answering? If not, it gets restarted
+- **`/health`** (readiness): can it reach its database? If not, it gets no traffic until it recovers
+- **`/metrics`**: request counts, errors, latency and memory for Prometheus
 - **`/chaos`**: switches the chaos engine flips to simulate failures (protected by a token)
 
-## Chaos scenarios
+## Chaos scenarios and how each one is handled
 
-| Scenario | What it simulates | What you should see |
-|---|---|---|
-| `crash-payments` | The payment service crashes | Orders fail with 503 until Docker restarts payments (a few seconds) |
-| `crash-inventory` | The inventory service crashes | Orders fail until it restarts |
-| `slow-inventory` | Inventory takes 3 s, longer than the shop's 2 s timeout | The shop gives up quickly with 503 instead of hanging |
-| `flaky-payments` | A buggy release: 40% of charges fail | About 40% of orders fail; stock is released for each failed order |
-| `memory-leak-shop` | The shop leaks 512 KB per request | Memory climbs until the 256 MB limit kills the shop, then it restarts |
-| Pod killer (Kubernetes) | A machine or pod disappears | The other replica keeps serving; Kubernetes starts a replacement |
-| Bad deploy (Kubernetes) | A release that crashes on startup | New pods crash-loop, old pods keep serving; roll back to recover |
+| Scenario | What it simulates | Detected by | Fixed by |
+|---|---|---|---|
+| `crash-payments` / `crash-inventory` | A service crashes | `ServiceDown` alert | Docker restart policy / Kubernetes restarts the container |
+| `slow-inventory` | Inventory takes 3 s; the shop times out at 2 s | `HighErrorRate` on the shop | Remediator turns the slowness off |
+| `flaky-payments` | A buggy release: 40% of charges fail | `HighErrorRate` on payments and shop | Remediator turns the fault off on the broken instance only |
+| `memory-leak-shop` | The shop leaks 512 KB per request | `MemoryLeak` (over 160 MB) | Remediator stops the leak and restarts that process |
+| Pod killer (Kubernetes) | A pod or machine disappears | — (no user impact) | The second replica keeps serving; Kubernetes replaces the pod |
+| Bad deploy (Kubernetes) | A release that crashes on startup | `ServiceDown` on the new pod | Rolling update keeps the old pods serving; `helm rollback` |
 
-## Run it
+A knock-on alert (the shop failing *because* payments failed) is linked to the original incident instead of being reported as a mystery.
+
+## Run it with Docker Compose
 
 You need Docker Desktop and Python 3.12+.
 
 ```bash
-docker compose up -d --build              # start the store (db, inventory, payments, shop)
-pip install httpx prometheus-client       # for the simulator and chaos tools
+docker compose up -d --build              # store + simulator + Prometheus + Alertmanager + Grafana + remediator
+pip install httpx prometheus-client
 
-python simulator/simulate.py --rps 20     # terminal 1: simulated shoppers, live report every 5 s
-python chaos/chaos.py list                # terminal 2: see the scenarios
-python chaos/chaos.py flaky-payments      # break something...
-python chaos/chaos.py reset               # ...and fix it
-docker compose ps                         # watch crashed services come back
+python chaos/chaos.py flaky-payments      # break payments...
 ```
 
-Example simulator output during `flaky-payments`:
+Then watch it heal (about a minute):
+
+| Open | What you see |
+|---|---|
+| http://localhost:3000 | Grafana: healthy orders drop, error rate climbs, alert fires, fault goes away, recovery |
+| http://localhost:9090/alerts | Prometheus: the alert going *pending* → *firing* → resolved |
+| http://localhost:8004/incidents | The remediator's incidents (open `/incidents/INC-0001` for the full report) |
+
+Want to fix it yourself instead? Start with `AUTO_REMEDIATE=false docker compose up -d` and the remediator will only record incidents and "page a human".
+
+Example incident report:
 
 ```
-  14.8 orders/s | healthy  60.0% | p50  22 ms | p95  33 ms | declined=1, error_503=18, ok=26
+# INC-0001: HighErrorRate on payments
+| Status | resolved |  | Time to mitigate | 2s |  | Time to resolve | 1m 25s |
+
+## Timeline
+- 10:00:30  Alert HighErrorRate fired: payments: 41% of requests are failing
+- 10:00:32  Diagnosis: payments (payments:8000) has 40% of requests forced to fail
+- 10:00:32  Action: turned off the fault on payments (payments:8000)
+- 10:01:55  Alert HighErrorRate resolved
+
+## Root cause
+payments: 40% of requests forced to fail
 ```
+
+Other tools: `python simulator/simulate.py --rps 20` (live traffic report in the terminal), `python chaos/chaos.py list | status | reset`.
 
 ## Run it on Kubernetes (kind)
 
-Needs Docker Desktop plus `winget install Kubernetes.kind Kubernetes.kubectl Helm.Helm`.
+Needs Docker Desktop running plus `winget install Kubernetes.kind Kubernetes.kubectl Helm.Helm` (open a new terminal after installing).
 
 ```powershell
-.\scripts\k8s-up.ps1                                        # cluster + metrics-server + Helm install
-kubectl get pods -n outagelab -w                             # watch the pods
-python simulator/simulate.py --rps 20                        # traffic (same ports as Compose)
+.\scripts\k8s-up.ps1                       # cluster + metrics-server + everything via Helm (5-10 min first time)
+kubectl get pods -n outagelab -w           # watch the pods
+python simulator/simulate.py --rps 20      # traffic (same ports as Compose, Grafana on :3000 too)
 
-kubectl apply -n outagelab -f deploy/chaos/kill-payments-pod.yaml          # kill a pod
+python chaos/chaos.py flaky-payments                                        # break one payments pod
+kubectl apply -n outagelab -f deploy/chaos/kill-payments-pod.yaml           # kill a pod
 helm upgrade outagelab deploy/helm/outagelab -n outagelab --reuse-values `
-  --set services.payments.faultyRelease=true --wait --timeout 60s          # ship a broken release
-helm rollback outagelab -n outagelab                                       # undo it
+  --set services.payments.faultyRelease=true --wait --timeout 60s           # ship a broken release
+helm rollback outagelab -n outagelab                                        # undo it
+.\scripts\k8s-down.ps1                                                      # delete the cluster
 ```
 
 What Kubernetes adds over Docker Compose:
@@ -83,7 +110,8 @@ What Kubernetes adds over Docker Compose:
 | HorizontalPodAutoscaler | The shop scales from 2 to 5 pods when CPU passes 60% |
 | StatefulSet + volume | PostgreSQL keeps its data across restarts |
 | Secrets | Database URL and chaos token live in a Kubernetes Secret |
-| RBAC | The pod killer may only list and delete pods in its namespace |
+| Service discovery | Prometheus finds every pod by its labels and watches each one separately |
+| RBAC | The pod killer may only delete pods; Prometheus may only list them |
 | CronJob | Optional chaos monkey kills a random pod every 5 minutes (`chaosMonkey.enabled=true`) |
 
 ## GitOps with Argo CD
@@ -96,27 +124,33 @@ Argo CD keeps the cluster matching `deploy/helm/outagelab` in Git. After every g
 
 ## CI/CD pipeline
 
+Every push runs the whole lab and breaks it on purpose:
+
 | Job | What it proves |
 |---|---|
-| Lint & unit tests | Code style and 14 unit tests |
-| Docker Compose chaos | The lab builds and starts; flaky payments drops health below 90% and recovers; a crashed service restarts |
-| Kubernetes (kind) | Helm chart installs; killing a payments pod keeps traffic over 90% healthy; a broken release never replaces working pods; `helm rollback` recovers |
+| Lint & unit tests | Code style, 20 unit tests, alert rules and Alertmanager config checked with the official `promtool` / `amtool` |
+| Docker Compose | The lab starts; flaky payments drops health below 90% and recovers; a crashed service restarts; **a real alert triggers the remediator, which fixes payments and writes the incident report** |
+| Kubernetes (kind) | Helm install; killing a pod keeps traffic over 90% healthy; a broken release never replaces working pods; `helm rollback` recovers; **the remediator fixes only the one broken pod** |
 | Publish | Pushes the image to `ghcr.io` and updates the GitOps tag (main branch only) |
 
-## Tests
+## Project layout
 
-```bash
-pip install -r requirements-dev.txt
-pytest
 ```
-
+services/        shop, inventory, payments (the store), remediator (the auto-fixer), common (health, metrics, chaos)
+simulator/       fake shoppers, with a live report and a pass/fail threshold for CI
+chaos/           chaos CLI and the in-cluster pod killer
+deploy/helm/     Helm chart; files/ holds alert rules, Alertmanager routing and the Grafana dashboard
+deploy/kind/     local cluster config     deploy/chaos/  chaos Jobs     deploy/argocd/  Argo CD app
+scripts/         start/stop scripts (Windows and Linux)
+tests/           unit tests
+```
 
 ## Tech
 
-Python 3.12 · FastAPI · PostgreSQL · SQLAlchemy · httpx · Prometheus client · Docker · Docker Compose · Kubernetes (kind) · Helm · Argo CD · GitHub Actions · GitHub Container Registry · pytest · ruff
+Python 3.12 · FastAPI · PostgreSQL · SQLAlchemy · httpx · Docker · Docker Compose · Kubernetes (kind) · Helm · Argo CD · Prometheus · Alertmanager · Grafana · GitHub Actions · GitHub Container Registry · pytest · ruff
 
-## Roadmap
+## What I'd add next
 
-- [x] **Day 1:** mock store, traffic simulator, chaos engine, Docker Compose, CI chaos smoke test
-- [x] **Day 2:** Kubernetes (kind) + Helm, chaos as Kubernetes jobs, self-healing with probes and autoscaling, CI/CD to GHCR, Argo CD
-- [ ] **Day 3:** Prometheus + Grafana, alerts that trigger automatic fixes, auto-generated incident reports, Terraform on Azure
+- **Cloud:** run the same Helm chart on a managed cluster (AKS/EKS) provisioned with Terraform. Kept local here so the project costs nothing to run.
+- **Logs and traces:** ship the JSON logs to Loki and add OpenTelemetry traces to follow one order across services.
+- **Smarter playbooks:** roll back a deployment automatically when its new pods fail, and post incidents to Slack.

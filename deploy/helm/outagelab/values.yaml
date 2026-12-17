@@ -47,3 +47,16 @@ chaosMonkey:
   enabled: false
   schedule: "*/5 * * * *"    # every 5 minutes
   targets: [payments, inventory, shop]
+
+# Day 3: Prometheus + Alertmanager + Grafana. nodePort = port kind exposes on your laptop.
+monitoring:
+  enabled: true
+  prometheus: { image: prom/prometheus:v3.5.0, nodePort: 30090 }      # localhost:9090
+  alertmanager: { image: prom/alertmanager:v0.28.1, nodePort: 30093 } # localhost:9093
+  grafana: { image: grafana/grafana:12.1.0, nodePort: 30030 }         # localhost:3000
+
+# The bot that receives alerts, fixes the cause and writes incident reports.
+remediator:
+  enabled: true
+  autoRemediate: true        # false = only record incidents, fix things yourself
+  nodePort: 30004            # localhost:8004

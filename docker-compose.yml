@@ -1,7 +1,8 @@
 # The whole lab on your laptop:   docker compose up --build
 # Then in another terminal:       python chaos/chaos.py crash-payments
 #
-# Ports on your laptop:  shop 8001 | inventory 8002 | payments 8003 | simulator metrics 9100
+# Ports on your laptop:  shop 8001 | inventory 8002 | payments 8003 | remediator 8004
+#                        Grafana 3000 | Prometheus 9090 | Alertmanager 9093 | simulator metrics 9100
 
 x-service: &service
   build: .
@@ -71,5 +72,53 @@ services:
       shop:
         condition: service_healthy
 
+  # ---------- Monitoring and auto-remediation (Day 3) ----------
+  remediator:
+    <<: *service
+    environment:
+      <<: *env
+      SERVICE: remediator
+      PROMETHEUS_URL: http://prometheus:9090
+      AUTO_REMEDIATE: ${AUTO_REMEDIATE:-true}   # false = only record incidents, fix things yourself
+    ports: ["8004:8000"]
+    volumes:
+      - incidents:/app/incidents
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+    volumes:
+      - ./deploy/helm/outagelab/files/prometheus-compose.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/helm/outagelab/files/alerts.yml:/etc/prometheus/alerts.yml:ro
+    ports: ["9090:9090"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/ready"]
+      interval: 5s
+      retries: 20
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    restart: unless-stopped
+    volumes:
+      - ./deploy/helm/outagelab/files/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    ports: ["9093:9093"]
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    restart: unless-stopped
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"          # local lab: no login needed to look
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/dashboard.json
+    volumes:
+      - ./deploy/helm/outagelab/files/grafana-datasource.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+      - ./deploy/helm/outagelab/files/grafana-dashboards.yml:/etc/grafana/provisioning/dashboards/outagelab.yml:ro
+      - ./deploy/helm/outagelab/files/dashboard.json:/var/lib/grafana/dashboards/dashboard.json:ro
+    ports: ["3000:3000"]
+
 volumes:
   pgdata:
+  incidents:

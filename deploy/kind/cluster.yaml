@@ -1,6 +1,7 @@
 # A local Kubernetes cluster (kind = Kubernetes IN Docker).
 # The port mappings make the store reachable on your laptop at the same ports as Docker Compose:
-#   shop -> localhost:8001, inventory -> localhost:8002, payments -> localhost:8003
+#   shop 8001, inventory 8002, payments 8003, remediator 8004
+#   Grafana 3000, Prometheus 9090, Alertmanager 9093
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 name: outagelab
@@ -10,3 +11,7 @@ nodes:
       - { containerPort: 30001, hostPort: 8001 }
       - { containerPort: 30002, hostPort: 8002 }
       - { containerPort: 30003, hostPort: 8003 }
+      - { containerPort: 30004, hostPort: 8004 }
+      - { containerPort: 30030, hostPort: 3000 }
+      - { containerPort: 30090, hostPort: 9090 }
+      - { containerPort: 30093, hostPort: 9093 }
