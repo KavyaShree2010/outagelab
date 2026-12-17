@@ -1,0 +1,19 @@
+# Kill one random inventory pod. Kubernetes notices and starts a replacement.
+# Run:  kubectl apply -n outagelab -f deploy/chaos/kill-inventory-pod.yaml
+# Rerun: kubectl delete job -n outagelab kill-inventory-pod   (then apply again)
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kill-inventory-pod
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 300
+  template:
+    spec:
+      serviceAccountName: chaos
+      restartPolicy: Never
+      containers:
+        - name: pod-killer
+          image: ghcr.io/kavyashree2010/outagelab:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "chaos/pod_killer.py", "inventory"]

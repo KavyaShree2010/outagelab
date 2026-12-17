@@ -142,3 +142,22 @@ def test_shop_survives_flaky_payments(wired_shop, pay):
     pay.post("/chaos", json={"error_rate": 1.0}, headers=TOKEN)
     r = wired_shop.post("/orders", json={"sku": "TEA-01", "qty": 1})
     assert r.status_code == 503  # a clear error, not a crash or a hang
+
+
+# --- health checks and releases --------------------------------------------------------
+
+
+def test_liveness_ignores_chaos_and_database(pay):
+    pay.post("/chaos", json={"error_rate": 1.0}, headers=TOKEN)
+    r = pay.get("/health/live")
+    assert r.status_code == 200 and "version" in r.json()
+
+
+def test_faulty_release_refuses_to_start(monkeypatch):
+    from services.common.app import create_service
+
+    monkeypatch.setenv("FAULTY_RELEASE", "1")
+    app, _ = create_service("broken")
+    with pytest.raises(RuntimeError, match="faulty release"):
+        with TestClient(app):
+            pass

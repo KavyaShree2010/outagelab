@@ -1,4 +1,4 @@
-name: CI
+name: CI/CD
 
 on:
   push:
@@ -9,7 +9,11 @@ on:
 permissions:
   contents: read
 
+env:
+  IMAGE: ghcr.io/kavyashree2010/outagelab
+
 jobs:
+  # ------------------------------------------------------------------
   test:
     name: Lint & unit tests
     runs-on: ubuntu-latest
@@ -24,8 +28,9 @@ jobs:
       - run: ruff check . && ruff format --check .
       - run: pytest
 
-  chaos-smoke:
-    name: Boot the lab, send traffic, break it, watch it heal
+  # ------------------------------------------------------------------
+  compose-chaos:
+    name: Docker Compose - break it, watch it heal
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -33,30 +38,130 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install httpx prometheus-client
-
-      - name: Start the lab with Docker Compose
+      - name: Start the lab
         run: docker compose up -d --build --wait db inventory payments shop
-
-      - name: Normal traffic should be healthy
-        run: python simulator/simulate.py --rps 10 --duration 10 --report-every 5 --metrics-port 0
-
-      - name: Flaky payments should hurt, then recover after reset
+      - name: Normal traffic is healthy
+        run: python simulator/simulate.py --rps 10 --duration 10 --metrics-port 0 --min-healthy 95
+      - name: Flaky payments hurts, reset recovers
         run: |
           python chaos/chaos.py flaky-payments
-          python simulator/simulate.py --rps 10 --duration 6 --report-every 6 --metrics-port 0
+          if python simulator/simulate.py --rps 10 --duration 6 --metrics-port 0 --min-healthy 90; then
+            echo "Flaky payments should have pushed healthy orders below 90%"; exit 1
+          fi
           python chaos/chaos.py reset
-
-      - name: A crashed service should be restarted automatically
+          python simulator/simulate.py --rps 10 --duration 6 --metrics-port 0 --min-healthy 95
+      - name: A crashed service is restarted automatically
         run: |
           python chaos/chaos.py crash-payments
           for i in $(seq 1 30); do
-            if curl -fsS localhost:8003/health; then echo; echo "payments is back after ~$((i * 2))s"; exit 0; fi
+            if curl -fsS localhost:8003/health; then echo; echo "payments back after ~$((i * 2))s"; exit 0; fi
             sleep 2
           done
-          echo "payments did not come back"; docker compose ps; docker compose logs payments; exit 1
+          docker compose ps; docker compose logs payments; exit 1
 
-      - name: Show container status and order stats
-        if: always()
+  # ------------------------------------------------------------------
+  kubernetes:
+    name: Kubernetes (kind) - self-healing and bad-deploy rollback
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install httpx prometheus-client
+      - uses: azure/setup-helm@v4
+
+      - name: Lint the Helm chart
+        run: helm lint deploy/helm/outagelab
+
+      - name: Create a kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: outagelab
+          config: deploy/kind/cluster.yaml
+
+      - name: Build the image and load it into the cluster
         run: |
-          docker compose ps
-          curl -s localhost:8001/orders/stats || true
+          docker build --build-arg VERSION=${{ github.sha }} -t $IMAGE:latest .
+          kind load docker-image $IMAGE:latest --name outagelab
+
+      - name: Install OutageLab with Helm
+        run: |
+          helm install outagelab deploy/helm/outagelab -n outagelab --create-namespace \
+            --set image.tag=latest --set image.pullPolicy=Never --wait --timeout 5m
+          kubectl get pods -n outagelab -o wide
+
+      - name: Normal traffic is healthy
+        run: python simulator/simulate.py --rps 10 --duration 15 --metrics-port 0 --min-healthy 95
+
+      - name: Kill a payments pod - traffic stays healthy and the pod is replaced
+        run: |
+          python simulator/simulate.py --rps 10 --duration 30 --metrics-port 0 --min-healthy 90 &
+          SIM=$!
+          sleep 5
+          sed 's/imagePullPolicy: IfNotPresent/imagePullPolicy: Never/' deploy/chaos/kill-payments-pod.yaml \
+            | kubectl apply -n outagelab -f -
+          kubectl wait -n outagelab --for=condition=complete job/kill-payments-pod --timeout=60s
+          kubectl logs -n outagelab job/kill-payments-pod
+          wait $SIM
+          kubectl rollout status deploy/payments -n outagelab --timeout=120s
+          kubectl get pods -n outagelab -l app.kubernetes.io/component=payments
+
+      - name: Ship a broken payments release - old pods keep serving
+        run: |
+          if helm upgrade outagelab deploy/helm/outagelab -n outagelab --reuse-values \
+               --set services.payments.faultyRelease=true --wait --timeout 60s; then
+            echo "The broken release should not have become healthy"; exit 1
+          fi
+          kubectl get pods -n outagelab -l app.kubernetes.io/component=payments
+          python simulator/simulate.py --rps 10 --duration 15 --metrics-port 0 --min-healthy 90
+
+      - name: Roll back and confirm recovery
+        run: |
+          helm rollback outagelab 1 -n outagelab --wait --timeout 3m
+          kubectl rollout status deploy/payments -n outagelab --timeout=120s
+          helm history outagelab -n outagelab
+          python simulator/simulate.py --rps 10 --duration 10 --metrics-port 0 --min-healthy 95
+
+      - name: Show the cluster on failure
+        if: failure()
+        run: |
+          kubectl get all -n outagelab
+          kubectl describe pods -n outagelab | tail -100
+          kubectl logs -n outagelab -l app.kubernetes.io/component=payments --tail 30 --prefix
+
+  # ------------------------------------------------------------------
+  publish:
+    name: Publish image and update GitOps
+    needs: [test, compose-chaos, kubernetes]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    concurrency: publish
+    permissions:
+      contents: write   # to commit the new image tag
+      packages: write   # to push to GitHub Container Registry
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: VERSION=${{ github.sha }}
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:latest
+
+      - name: Point Argo CD at the new image (Git is the source of truth)
+        run: |
+          sed -i "s/^  tag: .*/  tag: ${{ github.sha }}/" deploy/helm/outagelab/values-gitops.yaml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add deploy/helm/outagelab/values-gitops.yaml
+          git commit -m "Deploy ${GITHUB_SHA::7} [skip ci]" || exit 0
+          git pull --rebase origin main
+          git push origin HEAD:main

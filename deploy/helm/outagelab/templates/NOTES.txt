@@ -1,0 +1,6 @@
+OutageLab is starting in namespace {{ .Release.Namespace }} (image {{ include "outagelab.image" . }}).
+
+Watch it come up:    kubectl get pods -n {{ .Release.Namespace }} -w
+Shop (via kind):     http://localhost:8001/docs
+Break it:            python chaos/chaos.py flaky-payments
+Kill a pod:          kubectl apply -n {{ .Release.Namespace }} -f deploy/chaos/kill-payments-pod.yaml

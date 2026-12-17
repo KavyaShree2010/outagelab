@@ -1,0 +1,9 @@
+# Used by Argo CD. The CI pipeline updates image.tag here after every successful build,
+# and Argo CD deploys whatever this file says: Git is the source of truth.
+image:
+  repository: ghcr.io/kavyashree2010/outagelab
+  tag: latest
+  pullPolicy: IfNotPresent
+simulator:
+  enabled: true
+  rps: 10

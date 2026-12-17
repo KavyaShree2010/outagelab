@@ -73,12 +73,13 @@ def report(results: list, window_s: float):
     )
 
 
-async def run(rps: float, duration: float, report_every: float):
+async def run(rps: float, duration: float, report_every: float) -> float:
+    """Returns the overall healthy share (0-100) for the whole run."""
     print(f"Simulating {rps} orders/s against {SHOP_URL} for {duration:.0f}s (Ctrl+C to stop)")
     limits = httpx.Limits(max_connections=500)
     async with httpx.AsyncClient(timeout=5.0, limits=limits) as client:
         end = time.monotonic() + duration
-        stats = {"window": []}
+        stats = {"window": [], "all": Counter()}
         last_report = time.monotonic()
         tasks = set()
         while time.monotonic() < end:
@@ -88,9 +89,15 @@ async def run(rps: float, duration: float, report_every: float):
             await asyncio.sleep(1 / rps)
             if time.monotonic() - last_report >= report_every:
                 report(stats["window"], time.monotonic() - last_report)
+                stats["all"].update(o for o, _ in stats["window"])
                 stats["window"] = []
                 last_report = time.monotonic()
         await asyncio.gather(*tasks, return_exceptions=True)
+    stats["all"].update(o for o, _ in stats["window"])
+    total = sum(stats["all"].values())
+    healthy = (stats["all"]["ok"] + stats["all"]["declined"]) / total * 100 if total else 0.0
+    print(f"Overall: {total} orders, {healthy:.1f}% healthy, {dict(stats['all'])}")
+    return healthy
 
 
 def main():
@@ -99,6 +106,11 @@ def main():
     parser.add_argument("--duration", type=float, default=float(os.getenv("SIM_DURATION", "3600")))
     parser.add_argument("--report-every", type=float, default=5)
     parser.add_argument(
+        "--min-healthy",
+        type=float,
+        help="exit with an error if the healthy share ends below this percent (used by CI)",
+    )
+    parser.add_argument(
         "--metrics-port", type=int, default=int(os.getenv("SIM_METRICS_PORT", "9100"))
     )
     args = parser.parse_args()
@@ -106,9 +118,12 @@ def main():
     if args.metrics_port:
         start_http_server(args.metrics_port)
     try:
-        asyncio.run(run(args.rps, args.duration, args.report_every))
+        healthy = asyncio.run(run(args.rps, args.duration, args.report_every))
     except KeyboardInterrupt:
         print("\nstopped")
+        return
+    if args.min_healthy is not None and healthy < args.min_healthy:
+        raise SystemExit(f"FAIL: {healthy:.1f}% healthy is below the required {args.min_healthy}%")
 
 
 if __name__ == "__main__":

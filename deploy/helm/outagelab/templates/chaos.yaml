@@ -1,0 +1,60 @@
+# Permissions for the pod killer: it may list and delete pods in this namespace, nothing else.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: chaos
+  labels:
+    {{- include "outagelab.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: chaos-pod-killer
+  labels:
+    {{- include "outagelab.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: chaos-pod-killer
+  labels:
+    {{- include "outagelab.labels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: chaos
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: chaos-pod-killer
+{{- if .Values.chaosMonkey.enabled }}
+---
+# Chaos monkey: on a schedule, kill one random store pod and let Kubernetes heal it.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: chaos-monkey
+  labels:
+    {{- include "outagelab.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.chaosMonkey.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        spec:
+          serviceAccountName: chaos
+          restartPolicy: Never
+          containers:
+            - name: chaos-monkey
+              image: {{ include "outagelab.image" . }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              command: ["python", "chaos/pod_killer.py", {{ join "," .Values.chaosMonkey.targets | quote }}]
+{{- end }}

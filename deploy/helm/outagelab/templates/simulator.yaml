@@ -1,0 +1,40 @@
+{{- if .Values.simulator.enabled }}
+# Simulated shoppers running inside the cluster, sending orders to the shop nonstop.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: simulator
+  labels:
+    {{- include "outagelab.labels" . | nindent 4 }}
+    app.kubernetes.io/component: simulator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: simulator
+  template:
+    metadata:
+      labels:
+        {{- include "outagelab.labels" . | nindent 8 }}
+        app.kubernetes.io/component: simulator
+    spec:
+      containers:
+        - name: simulator
+          image: {{ include "outagelab.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: SERVICE
+              value: simulator
+            - name: SHOP_URL
+              value: http://shop:8000
+            - name: SIM_RPS
+              value: {{ .Values.simulator.rps | quote }}
+            - name: SIM_DURATION
+              value: "31536000"
+          ports:
+            - name: metrics
+              containerPort: 9100
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 256Mi }
+{{- end }}

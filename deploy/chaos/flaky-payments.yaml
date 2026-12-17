@@ -1,0 +1,24 @@
+# Turn on the flaky-payments scenario from inside the cluster for 120 seconds.
+# Run:  kubectl apply -n outagelab -f deploy/chaos/flaky-payments.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: flaky-payments
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 300
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: chaos
+          image: ghcr.io/kavyashree2010/outagelab:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "chaos/chaos.py", "flaky-payments", "--duration", "120"]
+          env:
+            - { name: SHOP_URL, value: "http://shop:8000" }
+            - { name: INVENTORY_URL, value: "http://inventory:8000" }
+            - { name: PAYMENTS_URL, value: "http://payments:8000" }
+            - name: CHAOS_TOKEN
+              valueFrom:
+                secretKeyRef: { name: outagelab-secrets, key: CHAOS_TOKEN }

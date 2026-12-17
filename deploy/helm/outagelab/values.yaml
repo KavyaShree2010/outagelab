@@ -1,0 +1,49 @@
+# Default settings for the OutageLab chart.
+# Override any of these with --set or another values file (values-gitops.yaml for Argo CD).
+
+image:
+  repository: ghcr.io/kavyashree2010/outagelab
+  tag: latest
+  pullPolicy: IfNotPresent
+
+# Token the chaos tools must send. Change it for anything beyond a local lab.
+chaosToken: local-chaos-token
+
+postgres:
+  image: postgres:16-alpine
+  user: outagelab
+  password: outagelab        # local lab only
+  database: outagelab
+  storage: 1Gi
+
+# Settings shared by every store service
+serviceDefaults:
+  replicas: 2                # two copies, so one can die without an outage
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { memory: 256Mi }
+
+# One entry per store service. nodePort = the port kind exposes on your laptop.
+services:
+  inventory:
+    nodePort: 30002
+  payments:
+    nodePort: 30003
+    faultyRelease: false     # true = ship a broken release (bad-deploy scenario)
+  shop:
+    nodePort: 30001
+    autoscaling:             # add shop pods when CPU is busy (needs metrics-server)
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 5
+      targetCPUPercent: 60
+
+simulator:
+  enabled: false
+  rps: 10
+
+# Kills a random store pod on a schedule, to prove the system heals itself.
+chaosMonkey:
+  enabled: false
+  schedule: "*/5 * * * *"    # every 5 minutes
+  targets: [payments, inventory, shop]

@@ -1,0 +1,128 @@
+# One Deployment + one Service for each store service (inventory, payments, shop).
+{{- range $name, $svc := .Values.services }}
+{{- $d := $.Values.serviceDefaults }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "outagelab.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  {{- if not (and $svc.autoscaling $svc.autoscaling.enabled) }}
+  replicas: {{ $svc.replicas | default $d.replicas }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: {{ $name }}
+  # Rolling update: start one new pod, wait until it's ready, then remove an old one.
+  # maxUnavailable: 0 means a broken release can never take capacity away.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        {{- include "outagelab.labels" $ | nindent 8 }}
+        app.kubernetes.io/component: {{ $name }}
+      annotations:
+        # Restart pods automatically when the secrets change
+        checksum/secrets: {{ include (print $.Template.BasePath "/secret.yaml") $ | sha256sum }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+      containers:
+        - name: {{ $name }}
+          image: {{ include "outagelab.image" $ }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: SERVICE
+              value: {{ $name }}
+            - name: APP_VERSION
+              value: {{ $.Values.image.tag | quote }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: { name: outagelab-secrets, key: DATABASE_URL }
+            - name: CHAOS_TOKEN
+              valueFrom:
+                secretKeyRef: { name: outagelab-secrets, key: CHAOS_TOKEN }
+            {{- if eq $name "shop" }}
+            - name: INVENTORY_URL
+              value: http://inventory:8000
+            - name: PAYMENTS_URL
+              value: http://payments:8000
+            {{- end }}
+            {{- if $svc.faultyRelease }}
+            - name: FAULTY_RELEASE
+              value: "1"
+            {{- end }}
+          # startupProbe: gives the app up to 60 s to start before the other probes begin
+          startupProbe:
+            httpGet: { path: /health/live, port: http }
+            periodSeconds: 2
+            failureThreshold: 30
+          # livenessProbe: if the process stops answering, restart the container
+          livenessProbe:
+            httpGet: { path: /health/live, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          # readinessProbe: only send traffic to pods that can reach the database
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          resources:
+            {{- toYaml ($svc.resources | default $d.resources) | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "outagelab.labels" $ | nindent 4 }}
+spec:
+  # NodePort: reachable from outside the cluster (kind maps it to your laptop)
+  type: NodePort
+  selector:
+    app.kubernetes.io/component: {{ $name }}
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+      nodePort: {{ $svc.nodePort }}
+{{- if and $svc.autoscaling $svc.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "outagelab.labels" $ | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $name }}
+  minReplicas: {{ $svc.autoscaling.minReplicas }}
+  maxReplicas: {{ $svc.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $svc.autoscaling.targetCPUPercent }}
+{{- end }}
+{{- end }}
