@@ -2,7 +2,7 @@
 # and Argo CD deploys whatever this file says: Git is the source of truth.
 image:
   repository: ghcr.io/kavyashree2010/outagelab
-  tag: e098f0d3f5c110928bc491b3e6cd7980fea9ffba
+  tag: f33218e6213c537b29b9ed8061fb576b197043dc
   pullPolicy: IfNotPresent
 simulator:
   enabled: true
