@@ -72,7 +72,7 @@ services:
       shop:
         condition: service_healthy
 
-  # ---------- Monitoring and auto-remediation (Day 3) ----------
+  # ---------- Monitoring and auto-remediation ----------
   remediator:
     <<: *service
     environment:

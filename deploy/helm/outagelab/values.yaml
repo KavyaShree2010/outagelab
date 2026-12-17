@@ -48,7 +48,7 @@ chaosMonkey:
   schedule: "*/5 * * * *"    # every 5 minutes
   targets: [payments, inventory, shop]
 
-# Day 3: Prometheus + Alertmanager + Grafana. nodePort = port kind exposes on your laptop.
+# Monitoring: Prometheus + Alertmanager + Grafana. nodePort = port kind exposes on your laptop.
 monitoring:
   enabled: true
   prometheus: { image: prom/prometheus:v3.5.0, nodePort: 30090 }      # localhost:9090

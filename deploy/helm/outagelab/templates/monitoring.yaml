@@ -1,4 +1,4 @@
-# Day 3: Prometheus (collects metrics, fires alerts) -> Alertmanager (routes alerts)
+# Monitoring: Prometheus (collects metrics, fires alerts) -> Alertmanager (routes alerts)
 #        -> remediator (fixes the cause, writes incident reports). Grafana shows it all.
 # The rule, routing and dashboard files live in files/ and are shared with Docker Compose.
 {{- if .Values.monitoring.enabled }}

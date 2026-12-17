@@ -5,10 +5,10 @@
 $ErrorActionPreference = "Stop"
 $Image = "ghcr.io/kavyashree2010/outagelab:latest"
 
-# A cluster made before Day 3 lacks the monitoring ports, so recreate it once.
+# A cluster made by an older version lacks the monitoring ports, so recreate it once.
 if ((kind get clusters | Select-String -Quiet "^outagelab$") -and
     -not (docker port outagelab-control-plane | Select-String -Quiet "30030")) {
-    Write-Host "Cluster is missing the Day 3 ports; recreating it..."
+    Write-Host "Cluster is missing the monitoring ports; recreating it..."
     kind delete cluster --name outagelab
 }
 

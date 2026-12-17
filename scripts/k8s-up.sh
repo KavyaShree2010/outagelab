@@ -3,7 +3,7 @@
 set -euo pipefail
 IMAGE="ghcr.io/kavyashree2010/outagelab:latest"
 
-# A cluster made before Day 3 lacks the monitoring ports, so recreate it once.
+# A cluster made by an older version lacks the monitoring ports, so recreate it once.
 if kind get clusters | grep -qx outagelab && ! docker port outagelab-control-plane | grep -q 30030; then
   kind delete cluster --name outagelab
 fi
